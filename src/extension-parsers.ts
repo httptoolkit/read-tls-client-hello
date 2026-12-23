@@ -23,7 +23,8 @@ export function parseSniExtension(data: Buffer) {
             return null;
         }
 
-        const name = data.slice(offset, offset + nameLength).toString('ascii');
+        // Latin1 preserves the raw bytes of non-ASCII names, matching Node's own servername decoding
+        const name = data.slice(offset, offset + nameLength).toString('latin1');
         offset += nameLength;
 
         if (entryType === 0x0) return { serverName: name };

@@ -703,6 +703,35 @@ describe("ClientHello parsing", () => {
         expect(calculateJa4(clientHello)).to.be.a('string');
     });
 
+    it("decodes non-ASCII server names in the same way as Node", async () => {
+        const fixture = await fs.promises.readFile(path.join(__dirname, 'fixtures', 'chrome-tls-connect.bin'));
+        const hello = Buffer.from(fixture);
+        hello.set([0xC3, 0xA9], hello.indexOf('localhost')); // UTF-8 'é', so 'localhost' => 'écalhost'
+
+        const clientHello = await readTlsClientHello(Readable.from(hello, { objectMode: false }));
+
+        const nodeServerName = getDeferred<string>();
+        const tlsServer = makeDestroyable(tls.createServer({
+            key: testKey,
+            cert: testCert,
+            SNICallback: (name, callback) => {
+                nodeServerName.resolve(name);
+                callback(null, undefined);
+            }
+        }));
+        server = tlsServer;
+        tlsServer.on('tlsClientError', () => {}); // The modified hello can't complete a handshake
+        tlsServer.listen();
+        await new Promise((resolve) => tlsServer.on('listening', resolve));
+
+        const socket = net.connect((tlsServer.address() as net.AddressInfo).port);
+        socket.on('error', () => {});
+        socket.end(hello);
+
+        expect(await nodeServerName).to.equal('\u00c3\u00a9calhost');
+        expect(getExtensionData(clientHello, 'sni')?.serverName).to.equal(await nodeServerName);
+    });
+
     it("handles malformed extension data gracefully", async () => {
         // A truncated buffer that will cause most parsers to throw
         const truncated = Buffer.from([0x00]);
