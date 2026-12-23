@@ -40,6 +40,8 @@ This method reads the initial data from the socket, parses it, and then unshifts
 
 If parsing fails, this method will throw an error, but will still ensure all data is returned to the socket first, so that non-TLS streams can also be processed as normal.
 
+Client hellos split across multiple TLS records are reassembled automatically. To avoid unbounded buffering, hellos declaring a length over `MAX_CLIENT_HELLO_LENGTH` (131396 bytes, matching OpenSSL's limit, exported) are rejected.
+
 The returned promise resolves to a `TlsClientHelloMessage` object containing:
 
 * `version` - The ClientHello version field (`0x0303` for TLS 1.2 and 1.3 — for TLS 1.3+, check the `supported_versions` extension for the real negotiated version)

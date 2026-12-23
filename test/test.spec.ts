@@ -11,6 +11,7 @@ import { expect } from 'chai';
 import {
     getDeferred,
     streamToBuffer,
+    fragmentTlsRecord,
     testKey,
     testCert
 } from './test-util';
@@ -25,6 +26,7 @@ import {
     trackClientHellos,
     isGREASE,
     NonTlsError,
+    MAX_CLIENT_HELLO_LENGTH,
     extensionParsers,
     CIPHER_SUITES,
     EXTENSIONS,
@@ -955,6 +957,196 @@ describe("Stream handling", () => {
         const error = await getRejection(readTlsClientHello(Readable.from(record, { objectMode: false })));
         expect(error).to.not.be.instanceOf(NonTlsError);
         expect(error.message).to.equal('Client hello truncated');
+    });
+});
+
+describe("Fragmented client hellos", () => {
+
+    let chromeHello: Buffer;
+    before(async () => {
+        chromeHello = await fs.promises.readFile(path.join(__dirname, 'fixtures', 'chrome-tls-connect.bin'));
+    });
+
+    const CHROME_JA3 = 'cd08e31494f9531f560d64c695473da9';
+
+    const handshakeRecord = (payload: Buffer) => Buffer.concat([
+        Buffer.from([0x16, 0x03, 0x01, payload.byteLength >> 8, payload.byteLength & 0xff]),
+        payload
+    ]);
+
+    for (const fragmentSizes of [[1], [2], [3, 1000], [100], [511, 1]]) {
+        it(`parses a hello split into records of ${fragmentSizes.join(', ')} bytes`, async () => {
+            const fragmented = fragmentTlsRecord(chromeHello, fragmentSizes);
+            expect(fragmented.byteLength).to.be.greaterThan(chromeHello.byteLength);
+
+            const stream = Readable.from(fragmented, { objectMode: false });
+            const clientHello = await readTlsClientHello(stream);
+            const unfragmentedHello = await readTlsClientHello(Readable.from(chromeHello, { objectMode: false }));
+
+            expect(clientHello).to.deep.equal(unfragmentedHello);
+            expect(calculateJa3(clientHello)).to.equal(CHROME_JA3);
+
+            // All consumed data is returned to the stream:
+            expect(await streamToBuffer(stream)).to.deep.equal(fragmented);
+        });
+    }
+
+    it("parses a fragmented hello delivered one byte at a time", async () => {
+        const fragmented = fragmentTlsRecord(chromeHello, [50]);
+        const input = new PassThrough();
+
+        const helloPromise = readTlsClientHello(input);
+        for (const byte of fragmented) {
+            input.write(Buffer.from([byte]));
+            await new Promise((resolve) => setImmediate(resolve));
+        }
+        input.write('trailing data');
+        input.end();
+
+        expect(calculateJa3(await helloPromise)).to.equal(CHROME_JA3);
+        expect(await streamToBuffer(input)).to.deep.equal(
+            Buffer.concat([fragmented, Buffer.from('trailing data')])
+        );
+    });
+
+    it("rejects non-handshake records within the hello, returning data to the stream", async () => {
+        const partialHello = fragmentTlsRecord(chromeHello, [100]).subarray(0, 105);
+        const alert = Buffer.from([0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]);
+        const input = new PassThrough();
+        input.write(Buffer.concat([partialHello, alert]));
+
+        await expectNonTlsError(
+            readTlsClientHello(input),
+            'Unexpected TLS record type 0x15 within fragmented client hello'
+        );
+
+        input.end();
+        expect(await streamToBuffer(input)).to.deep.equal(Buffer.concat([partialHello, alert]));
+    });
+
+    it("rejects empty handshake records", async () => {
+        const fragmented = fragmentTlsRecord(chromeHello, [100]);
+        const emptyRecord = Buffer.from([0x16, 0x03, 0x01, 0x00, 0x00]);
+        const input = new PassThrough();
+        input.write(Buffer.concat([fragmented.subarray(0, 105), emptyRecord, fragmented.subarray(105)]));
+
+        await expectNonTlsError(readTlsClientHello(input), 'Unexpected empty TLS handshake record');
+    });
+
+    it("rejects hellos that declare an excessive length, without waiting for the data", async () => {
+        const length = MAX_CLIENT_HELLO_LENGTH + 1;
+        const input = new PassThrough(); // Never ended - we must fail without waiting for more
+        input.write(handshakeRecord(
+            Buffer.from([0x01, length >> 16, (length >> 8) & 0xff, length & 0xff, 0x03, 0x03])
+        ));
+
+        const error = await getRejection(readTlsClientHello(input));
+        expect(error).to.be.instanceOf(Error);
+        expect(error).to.not.be.instanceOf(NonTlsError);
+        expect(error.message).to.equal(
+            `Client hello too large: ${length} bytes (max ${MAX_CLIENT_HELLO_LENGTH})`
+        );
+    });
+
+    it("accepts hellos declaring exactly the maximum length", async () => {
+        const length = MAX_CLIENT_HELLO_LENGTH;
+        const input = new PassThrough();
+        input.end(handshakeRecord(
+            Buffer.from([0x01, length >> 16, (length >> 8) & 0xff, length & 0xff, 0x03, 0x03])
+        ));
+
+        // Passes the size check, and so waits for the remaining data:
+        await expectNonTlsError(readTlsClientHello(input), 'Stream closed before expected data could be read');
+    });
+
+    it("rejects non-hello handshake messages without waiting for the full message", async () => {
+        const input = new PassThrough(); // Never ended - we must fail without waiting for more
+        input.write(handshakeRecord(Buffer.from([0x02, 0x00, 0x10, 0x00, 0x03, 0x03])));
+
+        const error = await getRejection(readTlsClientHello(input));
+        expect(error).to.not.be.instanceOf(NonTlsError);
+        expect(error.message).to.equal("Can't calculate TLS fingerprint - not a TLS client hello");
+    });
+
+    it("rejects handshake data trailing the hello within the final record", async () => {
+        const record = handshakeRecord(Buffer.concat([chromeHello.subarray(5), Buffer.from([0x00])]));
+        const fragmented = fragmentTlsRecord(record, [300]);
+
+        const error = await getRejection(readTlsClientHello(Readable.from(fragmented, { objectMode: false })));
+        expect(error.message).to.equal('Unexpected client hello length: 508 (of 513)');
+    });
+
+    let server: DestroyableServer<net.Server> | undefined;
+    let proxy: DestroyableServer<net.Server> | undefined;
+
+    afterEach(async () => {
+        await Promise.all([
+            server?.destroy().catch(() => {}),
+            proxy?.destroy().catch(() => {})
+        ]);
+        server = proxy = undefined;
+    });
+
+    it("completes a real TLS handshake after reading a fragmented hello", async () => {
+        const httpsServer = makeDestroyable(
+            trackClientHellos(https.createServer({ key: testKey, cert: testCert }, (_req, res) => {
+                res.end('hello');
+            }))
+        );
+        server = httpsServer;
+        httpsServer.listen();
+        await new Promise((resolve) => httpsServer.on('listening', resolve));
+        const serverPort = (httpsServer.address() as net.AddressInfo).port;
+
+        const tlsSocketPromise = getDeferred<tls.TLSSocket>();
+        httpsServer.on('secureConnection', (socket) => tlsSocketPromise.resolve(socket));
+
+        const originalRecord = getDeferred<Buffer>();
+
+        // A proxy that splits the client's first TLS record into small records:
+        const fragmentingProxy = makeDestroyable(net.createServer(async (clientSocket) => {
+            const upstream = net.connect(serverPort);
+            upstream.pipe(clientSocket);
+
+            let buffered = Buffer.alloc(0);
+            const onData = (data: Buffer) => {
+                buffered = Buffer.concat([buffered, data]);
+                if (buffered.byteLength < 5) return;
+                const recordEnd = 5 + buffered.readUInt16BE(3);
+                if (buffered.byteLength < recordEnd) return;
+
+                clientSocket.removeListener('data', onData);
+                originalRecord.resolve(buffered.subarray(0, recordEnd));
+                upstream.write(fragmentTlsRecord(buffered.subarray(0, recordEnd), [50]));
+                upstream.write(buffered.subarray(recordEnd));
+                clientSocket.pipe(upstream);
+            };
+            clientSocket.on('data', onData);
+        }));
+        proxy = fragmentingProxy;
+        fragmentingProxy.listen();
+        await new Promise((resolve) => fragmentingProxy.on('listening', resolve));
+        const proxyPort = (fragmentingProxy.address() as net.AddressInfo).port;
+
+        const response = await new Promise<http.IncomingMessage>((resolve, reject) =>
+            https.get({
+                host: 'localhost',
+                port: proxyPort,
+                ca: [testCert],
+                servername: 'localhost'
+            }, resolve).on('error', reject)
+        );
+        expect((await streamToBuffer(response)).toString()).to.equal('hello');
+
+        const { ja3, ja4, ...fragmentedHello } = (await tlsSocketPromise).tlsClientHello!;
+        const unfragmentedHello = await readTlsClientHello(
+            Readable.from(await originalRecord, { objectMode: false })
+        );
+
+        expect(fragmentedHello).to.deep.equal(unfragmentedHello);
+        expect(getExtensionData(fragmentedHello, 'sni')).to.deep.equal({ serverName: 'localhost' });
+        expect(ja3).to.equal(calculateJa3(unfragmentedHello));
+        expect(ja4).to.equal(calculateJa4(unfragmentedHello));
     });
 });
 

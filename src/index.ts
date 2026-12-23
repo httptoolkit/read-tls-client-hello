@@ -64,22 +64,60 @@ export class NonTlsError extends Error {
     }
 }
 
-/**
- * Get the payload of the TLS record at the start of the data, or undefined if more data is required.
- */
-function getTlsRecordPayload(data: Buffer): Buffer | undefined {
-    if (data[0] !== 0x16) throw new Error("Can't calculate TLS fingerprint - not a TLS stream");
-    if (data.byteLength < 5) return;
+// Client hellos may be fragmented across multiple records, so we limit the size (excluding the 4-byte
+// handshake header) to avoid unbounded buffering. This matches OpenSSL's limit, above which it
+// rejects hellos with 'excessive message size'.
+export const MAX_CLIENT_HELLO_LENGTH = 131396;
 
-    const recordEnd = 5 + data.readUInt16BE(3);
-    if (data.byteLength < recordEnd) return;
+/**
+ * Reassemble the handshake message from the TLS records at the start of the data, or return undefined
+ * if more data is required. Stops early if the handshake header shows this can't be a valid client
+ * hello, so it can be rejected during parsing without waiting for more data.
+ */
+function reassembleHandshakeMessage(data: Buffer): Buffer | undefined {
+    const fragments: Buffer[] = [];
+    let handshakeLength = 0;
+    let expectedLength: number | undefined;
+    let offset = 0;
+
+    while (expectedLength === undefined || handshakeLength < expectedLength) {
+        if (offset >= data.byteLength) return;
+
+        const recordType = data[offset];
+        if (recordType !== 0x16) {
+            throw new Error(offset === 0
+                ? "Can't calculate TLS fingerprint - not a TLS stream"
+                : `Unexpected TLS record type 0x${
+                    recordType.toString(16).padStart(2, '0')
+                } within fragmented client hello`
+            );
+        }
+
+        if (offset + 5 > data.byteLength) return;
+        const recordLength = data.readUInt16BE(offset + 3);
+        if (recordLength === 0) throw new Error('Unexpected empty TLS handshake record');
+
+        const recordEnd = offset + 5 + recordLength;
+        if (recordEnd > data.byteLength) return;
+
+        fragments.push(data.subarray(offset + 5, recordEnd));
+        handshakeLength += recordLength;
+        offset = recordEnd;
+
+        if (expectedLength === undefined && handshakeLength >= 4) {
+            const header = Buffer.concat(fragments, 4);
+            const helloLength = header.readUIntBE(1, 3);
+            if (header[0] !== 0x1 || helloLength > MAX_CLIENT_HELLO_LENGTH) break;
+            expectedLength = 4 + helloLength;
+        }
+    }
 
     // Copied, so parsed results don't retain the (potentially large) raw stream data
-    return Buffer.from(data.subarray(5, recordEnd));
+    return Buffer.concat(fragments, handshakeLength);
 }
 
 /**
- * Read the client hello record payload from the stream. All consumed data is synchronously returned
+ * Read the client hello handshake message from the stream. All consumed data is synchronously returned
  * to the stream as soon as reading completes or fails (unless the stream itself has closed), to avoid
  * any gap in which the stream could otherwise emit 'end' while temporarily empty.
  */
@@ -129,7 +167,7 @@ const extractTlsHello = (inputStream: stream.Readable) => new Promise<Buffer>((r
         while ((chunk = inputStream.read()) !== null) {
             rawData = rawData ? Buffer.concat([rawData, chunk]) : chunk;
             try {
-                const hello = getTlsRecordPayload(rawData);
+                const hello = reassembleHandshakeMessage(rawData);
                 if (hello) return finish({ hello });
             } catch (error) {
                 return finish({ error });
@@ -166,7 +204,10 @@ export async function readTlsClientHello(inputStream: stream.Readable): Promise<
     const helloType = readUInt8();
     if (helloType !== 0x1) throw new Error("Can't calculate TLS fingerprint - not a TLS client hello");
 
-    const helloLength = readHelloBytes(3).readIntBE(0, 3);
+    const helloLength = readHelloBytes(3).readUIntBE(0, 3);
+    if (helloLength > MAX_CLIENT_HELLO_LENGTH) throw new Error(
+        `Client hello too large: ${helloLength} bytes (max ${MAX_CLIENT_HELLO_LENGTH})`
+    );
     if (helloLength !== clientHello.byteLength - 4) throw new Error(
         `Unexpected client hello length: ${helloLength} (of ${clientHello.byteLength})`
     );
