@@ -231,7 +231,8 @@ export async function readTlsClientHello(inputStream: stream.Readable): Promise<
 
     const allCompressionMethods: number[] = Array.from(compressionMethods);
 
-    const extensionsLength = readUInt16();
+    // Extensions are optional before TLS 1.3, and the block may be omitted entirely:
+    const extensionsLength = offset < clientHello.byteLength ? readUInt16() : 0;
     let readExtensionsDataLength = 0;
     const parsedExtensions: TlsExtension[] = [];
 

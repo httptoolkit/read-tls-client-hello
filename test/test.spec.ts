@@ -683,6 +683,26 @@ describe("ClientHello parsing", () => {
         expect(ch.ja4).to.be.a('string');
     });
 
+    it("parses hellos without an extensions block", async () => {
+        const hello = Buffer.concat([
+            Buffer.from([0x03, 0x01]), // version
+            Buffer.alloc(32), // random
+            Buffer.from([0x00]), // session id
+            Buffer.from([0x00, 0x02, 0x00, 0x2f]), // cipher suites
+            Buffer.from([0x01, 0x00]) // compression methods
+        ]);
+        const handshake = Buffer.concat([Buffer.from([0x01, 0x00, 0x00, hello.byteLength]), hello]);
+        const record = Buffer.concat([Buffer.from([0x16, 0x03, 0x01, 0x00, handshake.byteLength]), handshake]);
+
+        const clientHello = await readTlsClientHello(Readable.from(record, { objectMode: false }));
+        expect(clientHello.version).to.equal(0x0301);
+        expect(clientHello.cipherSuites).to.deep.equal([0x002f]);
+        expect(clientHello.compressionMethods).to.deep.equal([0]);
+        expect(clientHello.extensions).to.deep.equal([]);
+        expect(calculateJa3(clientHello)).to.be.a('string');
+        expect(calculateJa4(clientHello)).to.be.a('string');
+    });
+
     it("handles malformed extension data gracefully", async () => {
         // A truncated buffer that will cause most parsers to throw
         const truncated = Buffer.from([0x00]);
