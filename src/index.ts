@@ -12,50 +12,6 @@ export { extensionParsers } from './extension-parsers';
 export type { ExtensionDataMap } from './extension-parsers';
 export * from './lookup-tables';
 
-type ErrorWithConsumedData = Error & {
-    consumedData: Buffer
-};
-
-const collectBytes = (stream: stream.Readable, byteLength: number) => {
-    if (byteLength === 0) return Buffer.from([]);
-
-    return new Promise<Buffer>(async (resolve, reject) => {
-        const closeReject = () => reject(new Error('Stream closed before expected data could be read'));
-
-        const data: Buffer[] = [];
-
-        try {
-            stream.on('error', reject);
-            stream.on('close', closeReject);
-            let dataLength = 0;
-            let readNull = false;
-            do {
-                if (!stream.readable || readNull) await new Promise<Buffer>((resolve) => stream.once('readable', resolve));
-
-                const nextData = stream.read(byteLength - dataLength)
-                    ?? stream.read(); // If less than wanted data is available, at least read what we can get
-
-                if (nextData === null) {
-                    // Still null => tried to read, not enough data
-                    readNull = true;
-                    continue;
-                }
-
-                data.push(nextData);
-                dataLength += nextData.byteLength;
-            } while (dataLength < byteLength)
-
-            return resolve(Buffer.concat(data, byteLength));
-        } catch (e) {
-            Object.assign(e as ErrorWithConsumedData, { consumedData: data });
-            reject(e);
-        } finally {
-            stream.removeListener('error', reject);
-            stream.removeListener('close', closeReject);
-        }
-    });
-};
-
 // https://datatracker.ietf.org/doc/html/draft-davidben-tls-grease-01 defines GREASE values for various
 // TLS fields, reserving 0a0a, 1a1a, 2a2a, etc for ciphers, extension ids & supported groups.
 export const isGREASE = (value: number) => (value & 0x0f0f) == 0x0a0a;
@@ -108,80 +64,124 @@ export class NonTlsError extends Error {
     }
 }
 
-async function extractTlsHello(inputStream: stream.Readable): Promise<Buffer> {
-    const consumedData = [];
-    try {
-        consumedData.push(await collectBytes(inputStream, 1));
-        const [recordType] = consumedData[0];
-        if (recordType !== 0x16) throw new Error("Can't calculate TLS fingerprint - not a TLS stream");
+/**
+ * Get the payload of the TLS record at the start of the data, or undefined if more data is required.
+ */
+function getTlsRecordPayload(data: Buffer): Buffer | undefined {
+    if (data[0] !== 0x16) throw new Error("Can't calculate TLS fingerprint - not a TLS stream");
+    if (data.byteLength < 5) return;
 
-        consumedData.push(await collectBytes(inputStream, 2));
-        const recordLengthBytes = await collectBytes(inputStream, 2);
-        consumedData.push(recordLengthBytes);
-        const recordLength = recordLengthBytes.readUInt16BE(0);
+    const recordEnd = 5 + data.readUInt16BE(3);
+    if (data.byteLength < recordEnd) return;
 
-        consumedData.push(await collectBytes(inputStream, recordLength));
-
-        // Put all the bytes back, so that this stream can still be used to create a real TLS session
-        return Buffer.concat(consumedData);
-    } catch (error: any) {
-        if (error.consumedData) {
-            // This happens if there's an error inside collectBytes with a partial read.
-            (error.consumedData as ErrorWithConsumedData).consumedData = Buffer.concat([
-                ...consumedData,
-                error.consumedData as Buffer
-            ])
-        } else {
-            Object.assign(error, { consumedData: Buffer.concat(consumedData) });
-        }
-
-        throw error;
-    }
+    // Copied, so parsed results don't retain the (potentially large) raw stream data
+    return Buffer.from(data.subarray(5, recordEnd));
 }
 
-export async function readTlsClientHello(inputStream: stream.Readable): Promise<TlsClientHelloMessage> {
-    const wasFlowing = inputStream.readableFlowing;
-    if (wasFlowing) inputStream.pause(); // Pause other readers, so we have time to precisely get the data we need.
+/**
+ * Read the client hello record payload from the stream. All consumed data is synchronously returned
+ * to the stream as soon as reading completes or fails (unless the stream itself has closed), to avoid
+ * any gap in which the stream could otherwise emit 'end' while temporarily empty.
+ */
+const extractTlsHello = (inputStream: stream.Readable) => new Promise<Buffer>((resolve, reject) => {
+    let rawData: Buffer | undefined;
+    let settled = false;
 
-    let clientHelloRecordData: Buffer;
-    try {
-        clientHelloRecordData = await extractTlsHello(inputStream);
-    } catch (error: any) {
-        if ('consumedData' in error) {
-            inputStream.unshift(error.consumedData as Buffer);
+    // Existing readers must not see the data we read (read() emits 'data' events) since it's all
+    // returned to the stream afterwards, so we detach them temporarily. Adding a 'readable' listener
+    // below also stops the stream flowing until we're done.
+    const initialFlowing = inputStream.readableFlowing;
+    const dataListeners = inputStream.rawListeners('data') as Array<(...args: unknown[]) => void>;
+    // Not removeAllListeners, which doesn't reset Readable's internal 'data' listening state:
+    for (const listener of dataListeners) inputStream.removeListener('data', listener);
+
+    const finish = (result: { hello: Buffer } | { error: unknown }) => {
+        if (settled) return;
+        settled = true;
+
+        inputStream.removeListener('readable', onReadable);
+        inputStream.removeListener('end', onEnd);
+        inputStream.removeListener('close', onEnd);
+        inputStream.removeListener('error', onError);
+
+        // Paused with no 'data' listeners, nothing can consume the returned data until we're ready
+        inputStream.pause();
+        if (rawData && !inputStream.readableEnded && !inputStream.destroyed) {
+            inputStream.unshift(rawData);
         }
-        if (wasFlowing) inputStream.resume(); // If there were other readers, resume and let them continue
-        throw new NonTlsError(error.message);
+
+        // Removing the 'readable' listener recalculates the flowing state in a nextTick, so we restore
+        // the original state afterwards, and only settle once that's complete.
+        process.nextTick(() => {
+            if (initialFlowing === false) inputStream.pause();
+            for (const listener of dataListeners) inputStream.on('data', listener);
+            if (initialFlowing === true) inputStream.resume();
+
+            if ('hello' in result) resolve(result.hello);
+            else reject(result.error);
+        });
+    };
+
+    const onEnd = () => finish({ error: new Error('Stream closed before expected data could be read') });
+    const onError = (error: Error) => finish({ error });
+    const onReadable = () => {
+        let chunk: Buffer | null;
+        while ((chunk = inputStream.read()) !== null) {
+            rawData = rawData ? Buffer.concat([rawData, chunk]) : chunk;
+            try {
+                const hello = getTlsRecordPayload(rawData);
+                if (hello) return finish({ hello });
+            } catch (error) {
+                return finish({ error });
+            }
+        }
+
+        if (inputStream.readableEnded || inputStream.destroyed) onEnd();
+    };
+
+    inputStream.on('readable', onReadable);
+    inputStream.on('end', onEnd);
+    inputStream.on('close', onEnd);
+    inputStream.on('error', onError);
+    onReadable(); // Handle any data that's already buffered
+});
+
+export async function readTlsClientHello(inputStream: stream.Readable): Promise<TlsClientHelloMessage> {
+    let clientHello: Buffer;
+    try {
+        clientHello = await extractTlsHello(inputStream);
+    } catch (error) {
+        throw new NonTlsError(error instanceof Error ? error.message : String(error));
     }
 
-    // Put all the bytes back, so that this stream can still be used to create a real TLS session
-    inputStream.unshift(clientHelloRecordData);
-    if (wasFlowing) inputStream.resume(); // If there were other readers, resume and let them continue
+    let offset = 0;
+    const advance = (byteLength: number) => {
+        if (offset + byteLength > clientHello.byteLength) throw new Error('Client hello truncated');
+        return (offset += byteLength) - byteLength;
+    };
+    const readUInt8 = () => clientHello[advance(1)];
+    const readUInt16 = () => clientHello.readUInt16BE(advance(2));
+    const readHelloBytes = (byteLength: number) => clientHello.subarray(advance(byteLength), offset);
 
-    // Collect all the hello bytes, and then give us a stream of exactly only those bytes, so we can
-    // still process them step by step in order:
-    const clientHello = clientHelloRecordData.slice(5); // Strip TLS record prefix
-    const helloDataStream = stream.Readable.from(clientHello, { objectMode: false });
-
-    const [helloType] = (await collectBytes(helloDataStream, 1));
+    const helloType = readUInt8();
     if (helloType !== 0x1) throw new Error("Can't calculate TLS fingerprint - not a TLS client hello");
 
-    const helloLength = (await collectBytes(helloDataStream, 3)).readIntBE(0, 3);
+    const helloLength = readHelloBytes(3).readIntBE(0, 3);
     if (helloLength !== clientHello.byteLength - 4) throw new Error(
         `Unexpected client hello length: ${helloLength} (of ${clientHello.byteLength})`
     );
 
-    const clientTlsVersion = await collectBytes(helloDataStream, 2);
-    const clientRandom = await collectBytes(helloDataStream, 32);
+    const clientTlsVersion = readHelloBytes(2);
+    const clientRandom = readHelloBytes(32);
 
-    const [sessionIdLength] = await collectBytes(helloDataStream, 1);
-    const sessionId = await collectBytes(helloDataStream, sessionIdLength);
+    const sessionIdLength = readUInt8();
+    const sessionId = readHelloBytes(sessionIdLength);
 
-    const cipherSuitesLength = (await collectBytes(helloDataStream, 2)).readUInt16BE(0);
-    const cipherSuites = await collectBytes(helloDataStream, cipherSuitesLength);
+    const cipherSuitesLength = readUInt16();
+    const cipherSuites = readHelloBytes(cipherSuitesLength);
 
-    const [compressionMethodsLength] = await collectBytes(helloDataStream, 1);
-    const compressionMethods = await collectBytes(helloDataStream, compressionMethodsLength);
+    const compressionMethodsLength = readUInt8();
+    const compressionMethods = readHelloBytes(compressionMethodsLength);
 
     const allCipherSuiteIds: number[] = [];
     for (let i = 0; i < cipherSuites.length; i += 2) {
@@ -190,14 +190,14 @@ export async function readTlsClientHello(inputStream: stream.Readable): Promise<
 
     const allCompressionMethods: number[] = Array.from(compressionMethods);
 
-    const extensionsLength = (await collectBytes(helloDataStream, 2)).readUInt16BE(0);
+    const extensionsLength = readUInt16();
     let readExtensionsDataLength = 0;
     const parsedExtensions: TlsExtension[] = [];
 
     while (readExtensionsDataLength < extensionsLength) {
-        const extensionId = (await collectBytes(helloDataStream, 2)).readUInt16BE(0);
-        const extensionLength = (await collectBytes(helloDataStream, 2)).readUInt16BE(0);
-        const extensionData = await collectBytes(helloDataStream, extensionLength);
+        const extensionId = readUInt16();
+        const extensionLength = readUInt16();
+        const extensionData = readHelloBytes(extensionLength);
 
         let parsedData: Record<string, unknown> | null = null;
         const parser = (extensionParsers as Record<number, ((data: Buffer) => Record<string, unknown> | null) | undefined>)[extensionId];

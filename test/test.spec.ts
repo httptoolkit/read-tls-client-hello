@@ -4,7 +4,7 @@ import * as net from 'net';
 import * as tls from 'tls';
 import * as http from 'http';
 import * as https from 'https';
-import { Readable } from 'stream';
+import { Readable, PassThrough } from 'stream';
 import { makeDestroyable, DestroyableServer } from 'destroyable-server';
 
 import { expect } from 'chai';
@@ -24,6 +24,7 @@ import {
     calculateJa4,
     trackClientHellos,
     isGREASE,
+    NonTlsError,
     extensionParsers,
     CIPHER_SUITES,
     EXTENSIONS,
@@ -50,6 +51,22 @@ const nodeMinorVersion = parseInt(process.version.slice(1).split('.')[1], 10);
 // Node 22.20+ and Node 24+ include ML-KEM support and renegotiation_info extension
 const hasNewTlsConfig = nodeMajorVersion >= 24 ||
     (nodeMajorVersion === 22 && nodeMinorVersion >= 20);
+
+const getRejection = async (promise: Promise<unknown>): Promise<Error> => {
+    try {
+        await promise;
+    } catch (e) {
+        if (e instanceof Error) return e;
+        throw e;
+    }
+    throw new Error('Expected rejection');
+};
+
+const expectNonTlsError = async (promise: Promise<unknown>, message: string) => {
+    const error = await getRejection(promise);
+    expect(error).to.be.instanceOf(NonTlsError);
+    expect(error.message).to.equal(message);
+};
 
 interface FingerprintResponse {
     ja3: string;
@@ -830,6 +847,114 @@ describe("Trust anchors extension parser", () => {
         });
         expect(getExtensionData(clientHello, 0xCA34)?.trustAnchors).to.deep.equal(expectedIds);
         expect(EXTENSIONS[0xCA34]).to.equal('trust_anchors');
+    });
+});
+
+describe("Stream handling", () => {
+
+    let chromeHello: Buffer;
+    before(async () => {
+        chromeHello = await fs.promises.readFile(path.join(__dirname, 'fixtures', 'chrome-tls-connect.bin'));
+    });
+
+    const CHROME_JA3 = 'cd08e31494f9531f560d64c695473da9';
+
+    it("reads a hello delivered one byte at a time", async () => {
+        const input = new PassThrough();
+
+        const helloPromise = readTlsClientHello(input);
+        for (const byte of chromeHello) {
+            input.write(Buffer.from([byte]));
+            await new Promise((resolve) => setImmediate(resolve));
+        }
+        input.write('trailing data');
+        input.end();
+
+        expect(calculateJa3(await helloPromise)).to.equal(CHROME_JA3);
+        expect(await streamToBuffer(input)).to.deep.equal(
+            Buffer.concat([chromeHello, Buffer.from('trailing data')])
+        );
+    });
+
+    it("leaves following records in the stream", async () => {
+        const changeCipherSpec = Buffer.from([0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
+        const stream = Readable.from(Buffer.concat([chromeHello, changeCipherSpec]), { objectMode: false });
+
+        expect(calculateJa3(await readTlsClientHello(stream))).to.equal(CHROME_JA3);
+        expect(await streamToBuffer(stream)).to.deep.equal(Buffer.concat([chromeHello, changeCipherSpec]));
+    });
+
+    it("delivers the hello exactly once to existing flowing readers", async () => {
+        const input = new PassThrough();
+        const received: Buffer[] = [];
+        input.on('data', (data: Buffer) => received.push(data));
+
+        const helloPromise = readTlsClientHello(input);
+        input.write(chromeHello.subarray(0, 50));
+        await new Promise((resolve) => setImmediate(resolve));
+        input.write(chromeHello.subarray(50));
+
+        expect(calculateJa3(await helloPromise)).to.equal(CHROME_JA3);
+        await new Promise((resolve) => setImmediate(resolve));
+
+        expect(input.readableFlowing).to.equal(true);
+        expect(Buffer.concat(received)).to.deep.equal(chromeHello);
+    });
+
+    it("leaves paused streams paused, with existing readers untouched", async () => {
+        const input = new PassThrough();
+        const received: Buffer[] = [];
+        input.on('data', (data: Buffer) => received.push(data));
+        input.pause();
+        input.write(chromeHello);
+
+        expect(calculateJa3(await readTlsClientHello(input))).to.equal(CHROME_JA3);
+        await new Promise((resolve) => setImmediate(resolve));
+
+        expect(input.readableFlowing).to.equal(false);
+        expect(received).to.deep.equal([]);
+
+        input.resume();
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(Buffer.concat(received)).to.deep.equal(chromeHello);
+    });
+
+    it("rejects if the stream fails part-way through a hello", async () => {
+        const input = new PassThrough();
+        input.write(chromeHello.subarray(0, 150));
+
+        const helloPromise = readTlsClientHello(input);
+        await new Promise((resolve) => setImmediate(resolve));
+        input.destroy(new Error('Connection reset'));
+
+        await expectNonTlsError(helloPromise, 'Connection reset');
+    });
+
+    it("rejects if the stream ends without closing part-way through a hello", async () => {
+        const input = new PassThrough({ autoDestroy: false }); // Like a half-open socket
+        input.end(chromeHello.subarray(0, 150));
+
+        await expectNonTlsError(readTlsClientHello(input), 'Stream closed before expected data could be read');
+        expect(input.destroyed).to.equal(false);
+    });
+
+    it("rejects if the stream has already ended", async () => {
+        const input = new PassThrough({ autoDestroy: false });
+        input.end();
+        input.resume();
+        await new Promise((resolve) => input.on('end', resolve));
+
+        await expectNonTlsError(readTlsClientHello(input), 'Stream closed before expected data could be read');
+    });
+
+    it("rejects truncated hello fields", async () => {
+        const body = Buffer.concat([Buffer.from([0x03, 0x03]), Buffer.alloc(32), Buffer.from([0x20])]); // Session id missing
+        const handshake = Buffer.concat([Buffer.from([0x01, 0x00, 0x00, body.byteLength]), body]);
+        const record = Buffer.concat([Buffer.from([0x16, 0x03, 0x01, 0x00, handshake.byteLength]), handshake]);
+
+        const error = await getRejection(readTlsClientHello(Readable.from(record, { objectMode: false })));
+        expect(error).to.not.be.instanceOf(NonTlsError);
+        expect(error.message).to.equal('Client hello truncated');
     });
 });
 
