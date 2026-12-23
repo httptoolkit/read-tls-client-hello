@@ -54,6 +54,9 @@ const nodeMinorVersion = parseInt(process.version.slice(1).split('.')[1], 10);
 const hasNewTlsConfig = nodeMajorVersion >= 24 ||
     (nodeMajorVersion === 22 && nodeMinorVersion >= 20);
 
+// OpenSSL 4 (so far only in Node 27 prereleases) adds more default groups
+const hasOpenSsl4 = parseInt(process.versions.openssl, 10) >= 4;
+
 const getRejection = async (promise: Promise<unknown>): Promise<Error> => {
     try {
         await promise;
@@ -123,7 +126,10 @@ describe("Read-TLS-Client-Hello", () => {
                 51
             ]);
             // Node 22.20+ / 24+ adds ML-KEM-768 (4588) and has different group order
-            expect(groups).to.deep.equal([4588, 29, 23, 30, 24, 25, 256, 257]);
+            expect(groups).to.deep.equal(hasOpenSsl4
+                ? [4588, 4587, 4590, 29, 23, 30, 24, 25, 41, 256, 257]
+                : [4588, 29, 23, 30, 24, 25, 256, 257]
+            );
         } else {
             expect(extensionIds).to.deep.equal([
                 11,
@@ -141,7 +147,7 @@ describe("Read-TLS-Client-Hello", () => {
                 ...(nodeMajorVersion >= 17 ? [256, 257, 258, 259, 260] : [])
             ]);
         }
-        expect(curveFormats).to.deep.equal([0, 1, 2]);
+        expect(curveFormats).to.deep.equal(hasOpenSsl4 ? [0] : [0, 1, 2]);
     });
 
     it("can read Node's client hello data", async () => {
@@ -190,7 +196,8 @@ describe("Read-TLS-Client-Hello", () => {
         expect(fingerprint).to.be.oneOf([
             '398430069e0a8ecfbc8db0778d658d77', // Node 12 - 16
             '0cce74b0d9b7f8528fb2181588d23793', // Node 17 - 22.18, 23.x
-            '944d1e1858cd278718f8a46b65d3212f' // Node 22.20+, 24+
+            '944d1e1858cd278718f8a46b65d3212f', // Node 22.20+, 24+
+            'dc4e8b4f4014ff1f7595582ff2730530' // OpenSSL 4
         ]);
     });
 
@@ -215,7 +222,8 @@ describe("Read-TLS-Client-Hello", () => {
         expect(fingerprint).to.be.oneOf([
             't13d591000_a33745022dd6_5ac7197df9d2', // Node 12 - 16
             't13d591000_a33745022dd6_1f22a2ca17c4', // Node 17 - 22.18, 23.x
-            't13d521100_b262b3658495_8e6e362c5eac' // Node 22.20+, 24+
+            't13d521100_b262b3658495_8e6e362c5eac', // Node 22.20+, 24+
+            't13d521100_b262b3658495_e44827223d20' // OpenSSL 4
         ]);
     });
 
@@ -350,7 +358,8 @@ describe("Read-TLS-Client-Hello", () => {
         expect(fingerprint).to.be.oneOf([
             '76cd17e0dc73c98badbb6ee3752dcf4c', // Node 12 - 16
             '6521bd74aad3476cdb3daa827288ec35', // Node 17 - 22.18, 23.x
-            'e29263fb066facf0f3d23ccaf0fe19da' // Node 22.20+, 24+
+            'e29263fb066facf0f3d23ccaf0fe19da', // Node 22.20+, 24+
+            '47aa51de7bfaf89954b0a1f8d5c965cf' // OpenSSL 4
         ]);
     });
 
