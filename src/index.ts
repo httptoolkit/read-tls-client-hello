@@ -223,6 +223,20 @@ export async function readTlsClientHello(inputStream: stream.Readable): Promise<
     };
 }
 
+// One-shot hashing is significantly faster, but only available in Node 20.12+/21.7+
+const hashHex: (algorithm: string, data: string) => string = typeof crypto.hash === 'function'
+    ? (algorithm, data) => crypto.hash(algorithm, data, 'hex')
+    : (algorithm, data) => crypto.createHash(algorithm).update(data).digest('hex');
+
+const hexList = (values: ArrayLike<number>) => {
+    let result = '';
+    for (let i = 0; i < values.length; i++) {
+        if (i > 0) result += ',';
+        result += values[i].toString(16).padStart(4, '0');
+    }
+    return result;
+};
+
 export function calculateJa3(clientHello: TlsClientHelloMessage) {
     const ciphers = clientHello.cipherSuites.filter(id => !isGREASE(id));
     const extensionIds = clientHello.extensions.map(e => e.id).filter(id => !isGREASE(id));
@@ -241,7 +255,7 @@ export function calculateJa3(clientHello: TlsClientHelloMessage) {
         curveFormats.join('-')
     ].join(',');
 
-    return crypto.createHash('md5').update(fingerprintString).digest('hex');
+    return hashHex('md5', fingerprintString);
 }
 
 export async function getTlsFingerprintAsJa3(rawStream: stream.Readable) {
@@ -287,28 +301,17 @@ export function calculateJa4(clientHello: TlsClientHelloMessage): string {
     const ja4_a = `${protocol}${version}${sni}${cipherCount}${extensionCount}${alpn}`;
 
     // Part B: Truncated SHA256 of cipher suites
-    const cipherHexValues = ciphers
-        .map(c => c.toString(16).padStart(4, '0'));
-    const sortedCiphers = [...cipherHexValues].sort().join(',');
     const cipherHash = ciphers.length
-        ? crypto.createHash('sha256')
-            .update(sortedCiphers)
-            .digest('hex')
-            .slice(0, 12)
+        ? hashHex('sha256', hexList(Uint16Array.from(ciphers).sort())).slice(0, 12)
         : '000000000000'; // No ciphers provided
 
     // Part C: Truncated SHA256 of extensions + sig algorithms
     // Get extensions (excluding SNI and ALPN)
-    const extensionsStr = extensionIds
-        .filter(e => e !== 0x0 && e !== 0x10)
-        .sort((a, b) => a - b)
-        .map(e => e.toString(16).padStart(4, '0'))
-        .join(',');
+    const extensionsStr = hexList(
+        Uint16Array.from(extensionIds.filter(e => e !== 0x0 && e !== 0x10)).sort()
+    );
 
-    const signatureAlgorithmsStr = sigAlgorithms
-        .filter(s => !isGREASE(s))
-        .map(s => s.toString(16).padStart(4, '0'))
-        .join(',');
+    const signatureAlgorithmsStr = hexList(sigAlgorithms.filter(s => !isGREASE(s)));
 
     // Add separator only if we have signature algorithms
     const separator = signatureAlgorithmsStr ? '_' : '';
@@ -316,10 +319,7 @@ export function calculateJa4(clientHello: TlsClientHelloMessage): string {
     // Combine and hash
     const ja4_c_raw = `${extensionsStr}${separator}${signatureAlgorithmsStr}`;
 
-    const extensionHash = crypto.createHash('sha256')
-        .update(ja4_c_raw)
-        .digest('hex')
-        .slice(0, 12);
+    const extensionHash = hashHex('sha256', ja4_c_raw).slice(0, 12);
 
     return `${ja4_a}_${cipherHash}_${extensionHash}`;
 }
