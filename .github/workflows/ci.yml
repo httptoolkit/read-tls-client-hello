@@ -66,17 +66,17 @@ jobs:
             echo "is_prerelease=true" >> $GITHUB_OUTPUT
           fi
 
-      # Make sure we have the latest npm for publishing:
-      - run: npm install -g npm@latest
+      # Make sure we have a recent npm for publishing:
+      - run: npm install -g npm@^11
 
       - name: Publish to npm
         run: |
           if [ "${{ steps.version-check.outputs.is_prerelease }}" == "true" ]; then
             echo "Publishing untagged prerelease"
-            npm publish --provenance --tag test
+            npm stage publish --provenance --tag test
             # We have to publish with a tag (so we use 'test') but we can clean it up:
             npm dist-tag rm read-tls-client-hello test --silent
           else
             echo "Publishing stable release with 'latest' tag"
-            npm publish --provenance
+            npm stage publish --provenance
           fi
